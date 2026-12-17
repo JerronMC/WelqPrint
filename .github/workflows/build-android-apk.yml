@@ -13,6 +13,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Start build log
+        run: |
+          {
+            echo "=== WelqPrint build log ==="
+            date -u
+            echo
+            echo "=== Files in repo ==="
+            find . -not -path './.git/*' -not -name '.git' | sort
+            echo
+          } > build-log.txt
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -40,11 +51,40 @@ jobs:
           XML
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          echo "=== Gradle build ===" >> build-log.txt
+          gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee -a build-log.txt
 
-      - name: Upload APK
+      - name: Name the APK WelqPrint.apk
+        run: |
+          mkdir -p out
+          cp build/outputs/apk/debug/*.apk out/WelqPrint.apk
+          echo "=== APK built: out/WelqPrint.apk ===" >> build-log.txt
+
+      - name: Show errors in the job summary
+        if: failure()
+        run: |
+          {
+            echo "## Build failed - main errors"
+            echo '```'
+            grep -n -E "error:|FAILURE|What went wrong|Execution failed|Could not|Caused by" -A4 build-log.txt | head -80
+            echo '```'
+            echo "Full log: download the **build-log** artifact below."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: WelqPrint-apk
-          path: build/outputs/apk/debug/*.apk
+          name: build-log
+          path: build-log.txt
+          if-no-files-found: warn
+
+      - name: Upload WelqPrint.apk
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WelqPrint
+          path: out/WelqPrint.apk
           if-no-files-found: error
