@@ -35,13 +35,15 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      # The repo is flat (only .github/workflows is a folder), so the Android
-      # res/ folder is created here at build time.
-      - name: Generate res folder
+      # The repo is flat (only .github/workflows is a folder). Android needs the
+      # standard src/main layout, so it is created here at build time.
+      - name: Arrange Android project layout
         run: |
-          mkdir -p res/drawable res/xml
-          cp ic_launcher.png res/drawable/ic_launcher.png
-          cat > res/xml/accessibility_service_config.xml <<'XML'
+          mkdir -p src/main/java/com/welqprint/app src/main/res/drawable src/main/res/xml
+          cp ./*.java src/main/java/com/welqprint/app/
+          cp AndroidManifest.xml src/main/AndroidManifest.xml
+          cp ic_launcher.png src/main/res/drawable/ic_launcher.png
+          cat > src/main/res/xml/accessibility_service_config.xml <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
@@ -49,6 +51,7 @@ jobs:
               android:canRetrieveWindowContent="false"
               android:notificationTimeout="200" />
           XML
+          find src -type f | sort >> build-log.txt
 
       - name: Build debug APK
         run: |
