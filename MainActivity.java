@@ -1,14 +1,18 @@
 package com.welqprint.app;
 
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
@@ -18,12 +22,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import android.app.Activity;
-import android.widget.Button;
-import android.widget.SeekBar;
-import android.widget.Switch;
-
-
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -32,211 +30,328 @@ import java.io.InputStream;
 import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
-    private static final int REQ_SHIZUKU = 4242;
+    private static final int REQ_SHIZUKU = 4242, REQ_PICK = 77;
     private static final String SHIZUKU_PKG = "moe.shizuku.privileged.api";
+    private static final int MATCH = LinearLayout.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = LinearLayout.LayoutParams.WRAP_CONTENT;
 
+    private final Handler h = new Handler(Looper.getMainLooper());
     private SharedPreferences sp;
-    private RingView preview;
-    private TextView a11yStatus, shizukuStatus;
+    private Cfg.S cs;
+    private Bitmap customBm;
+    private FpView preview;
+    private Bg bg;
+    private LinearLayout root;
+    private TextView a11yPill, shzPill, shzStatus, diagTv, customNote;
+    private GlassButton testBtn;
+    private TileGrid iconGrid;
     private boolean testing;
 
     private final Shizuku.OnRequestPermissionResultListener permL = (code, res) ->
             runOnUiThread(this::updateStatus);
 
-    private static final int REQ_PICK = 77;
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            refreshDiag();
+            h.postDelayed(this, 800);
+        }
+    };
 
-    @Override
-    protected void onActivityResult(int req, int res, Intent data) {
-        super.onActivityResult(req, res, data);
-        if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null)
-            importPng(data.getData());
-    }
-
-    private void pickPng() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("image/png");
-        startActivityForResult(i, REQ_PICK);
-    }
-
-    private float d;
-    private int dp(int v) { return Math.round(v * d); }
-
+    // ------------------------------------------------------------ lifecycle
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        d = getResources().getDisplayMetrics().density;
+        getWindow().setStatusBarColor(0xFF080C1E);
+        getWindow().setNavigationBarColor(0xFF05060F);
         sp = Cfg.sp(this);
+        cs = Cfg.load(this);
+        loadCustom();
         Shizuku.addRequestPermissionResultListener(permL);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(24), dp(20), dp(32));
+        bg = new Bg(this);
         ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
         sv.setFillViewport(true);
-        sv.addView(root);
-        setContentView(sv);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(Ui.dp(this, 16), Ui.dp(this, 22), Ui.dp(this, 16), Ui.dp(this, 36));
+        sv.addView(root, new ScrollView.LayoutParams(MATCH, WRAP));
+        bg.addView(sv, new FrameLayout.LayoutParams(MATCH, MATCH));
+        setContentView(bg);
 
-        TextView title = new TextView(this);
-        title.setText("WelqPrint");
-        title.setTextSize(28);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        root.addView(title);
-        TextView sub = new TextView(this);
-        sub.setText("Fingerprint ring for the lock screen. No root, no PC.");
-        sub.setPadding(0, dp(4), 0, dp(16));
-        root.addView(sub);
+        buildHeader();
+        buildPreview();
+        buildSetup();
+        buildIcons();
+        buildLook();
+        buildColors();
+        buildHoldAnim();
+        buildUnlockAnim();
+        buildHoldUnlock();
 
-        // preview
-        FrameLayout box = new FrameLayout(this);
-        box.setBackgroundColor(Color.BLACK);
-        preview = new RingView(this);
-        box.addView(preview, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        root.addView(box, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(160)));
+        TextView about = Ui.text(this, "WelqPrint v" + versionName() + "   |   Owner: Ron", 12f, 0x80FFFFFF, Ui.MED);
+        about.setGravity(Gravity.CENTER);
+        root.addView(about, Ui.lp(MATCH, WRAP, 0, Ui.dp(this, 26), 0, 0));
 
-        // step 1 accessibility
-        root.addView(header("1. Turn on the accessibility service"));
-        a11yStatus = new TextView(this);
-        root.addView(a11yStatus);
-        root.addView(button("Open accessibility settings", v -> {
-            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            toast("Find WelqPrint and turn it on");
-        }));
-
-        // adjust
-        root.addView(header("2. Adjust the ring"));
-        root.addView(slider("Size (dp)", "size", Cfg.DEF_SIZE, 30, 140));
-        root.addView(slider("Thickness (x0.1 dp)", "stroke10", Cfg.DEF_STROKE10, 10, 60));
-        root.addView(slider("Move left / right (dp)", "x", Cfg.DEF_X, -200, 200));
-        root.addView(slider("Move up from bottom (dp)", "y", Cfg.DEF_Y, 0, 500));
-        root.addView(button("Test on screen (tap again to stop)", v -> {
-            RingService s = RingService.instance;
-            if (s == null) { toast("Turn on the accessibility service first"); return; }
-            testing = !testing;
-            s.setForce(testing);
-        }));
-        TextView hint = new TextView(this);
-        hint.setText("Line the ring up with your in-display sensor, then lock the phone.");
-        hint.setPadding(0, dp(6), 0, 0);
-        root.addView(hint);
-
-        // custom icon
-        root.addView(header("Custom icon (optional)"));
-        root.addView(button("Import PNG (transparent background)", v -> pickPng()));
-        root.addView(button("Remove custom icon", v -> {
-            new File(getFilesDir(), "custom.png").delete();
-            sp.edit().putBoolean("custom", false).apply();
-            refresh();
-        }));
-
-        // shizuku
-        root.addView(header("3. Hold to unlock (optional, Shizuku)"));
-        Switch sw = new Switch(this);
-        sw.setText("Hold the ring to dismiss the lock screen");
-        sw.setChecked(sp.getBoolean("hold", false));
-        sw.setOnCheckedChangeListener((v, on) -> sp.edit().putBoolean("hold", on).apply());
-        root.addView(sw);
-        shizukuStatus = new TextView(this);
-        root.addView(shizukuStatus);
-        root.addView(button("Allow WelqPrint in Shizuku", v -> requestShizuku()));
-        TextView warn = new TextView(this);
-        warn.setText("Holding the ring for about 1 second asks Shizuku to dismiss the lock screen. "
-                + "If you use a PIN, pattern or password it only opens the PIN screen. "
-                + "WelqPrint cannot bypass your security.");
-        warn.setPadding(0, dp(6), 0, 0);
-        root.addView(warn);
-
-        TextView about = new TextView(this);
-        about.setText("Owner: Ron   |   v" + versionName());
-        about.setPadding(0, dp(28), 0, 0);
-        root.addView(about);
-
-        refresh();
+        applyTheme();
+        reload();
     }
 
-    @Override protected void onResume() { super.onResume(); updateStatus(); }
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateStatus();
+        h.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        h.removeCallbacks(tick);
+        super.onPause();
+    }
 
     @Override
     protected void onDestroy() {
+        if (testing && RingService.instance != null) RingService.instance.setForce(false);
         Shizuku.removeRequestPermissionResultListener(permL);
         super.onDestroy();
     }
 
-    // ---------- ui helpers ----------
-    private TextView header(String t) {
+    // ------------------------------------------------------------ sections
+    private GlassCard card(String title, String sub) {
+        GlassCard c = new GlassCard(this);
+        c.addView(Ui.text(this, title, 19f, 0xFFFFFFFF, Ui.BOLD));
+        if (sub != null) {
+            TextView s = Ui.text(this, sub, 13f, Ui.SUB, Typeface.DEFAULT);
+            s.setLineSpacing(0f, 1.1f);
+            c.addView(s, Ui.lp(MATCH, WRAP, 0, Ui.dp(this, 5), 0, 0));
+        }
+        root.addView(c, Ui.lp(MATCH, WRAP, 0, Ui.dp(this, 14), 0, 0));
+        return c;
+    }
+
+    private LinearLayout.LayoutParams gap(int top) {
+        return Ui.lp(MATCH, WRAP, 0, Ui.dp(this, top), 0, 0);
+    }
+
+    private void buildHeader() {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = Ui.text(this, "WelqPrint", 36f, 0xFFFFFFFF, Ui.LIGHT);
+        t.setLetterSpacing(-0.02f);
+        row.addView(t);
         TextView v = new TextView(this);
-        v.setText(t);
-        v.setTextSize(18);
-        v.setTypeface(null, android.graphics.Typeface.BOLD);
-        v.setPadding(0, dp(24), 0, dp(6));
-        return v;
+        Ui.pill(v, "v2.0", 0xFF9CC8FF);
+        row.addView(v, Ui.lp(WRAP, WRAP, Ui.dp(this, 12), Ui.dp(this, 6), 0, 0));
+        root.addView(row);
+        root.addView(Ui.text(this, "Your lock screen fingerprint, your way.", 14.5f, Ui.SUB, Typeface.DEFAULT),
+                gap(6));
+        LinearLayout pills = new LinearLayout(this);
+        a11yPill = new TextView(this);
+        shzPill = new TextView(this);
+        pills.addView(a11yPill);
+        pills.addView(shzPill, Ui.lp(WRAP, WRAP, Ui.dp(this, 8), 0, 0, 0));
+        root.addView(pills, gap(14));
     }
 
-    private Button button(String t, View.OnClickListener l) {
-        Button bt = new Button(this);
-        bt.setText(t);
-        bt.setOnClickListener(l);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        bt.setLayoutParams(lp);
-        return bt;
-    }
+    private void buildPreview() {
+        GlassCard c = card("Live preview", "Press and hold the fingerprint to see your hold and unlock animations.");
+        FrameLayout stage = new FrameLayout(this);
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF0C1226, 0xFF04050B});
+        g.setCornerRadius(Ui.dp(this, 22));
+        g.setStroke(Ui.dp(this, 1), 0x26FFFFFF);
+        stage.setBackground(g);
+        preview = new FpView(this);
+        preview.demo = true;
+        stage.addView(preview, new FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER));
+        c.addView(stage, Ui.lp(MATCH, Ui.dp(this, 250), 0, Ui.dp(this, 14), 0, 0));
 
-    private View slider(String label, String key, int def, int min, int max) {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        TextView tv = new TextView(this);
-        SeekBar s = new SeekBar(this);
-        s.setMax(max - min);
-        int cur = Math.max(min, Math.min(max, sp.getInt(key, def)));
-        s.setProgress(cur - min);
-        tv.setText(label + ": " + cur);
-        s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean user) {
-                int n = p + min;
-                tv.setText(label + ": " + n);
-                sp.edit().putInt(key, n).apply();
-                refresh();
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) { }
-            @Override public void onStopTrackingTouch(SeekBar sb) { }
+        LinearLayout row = new LinearLayout(this);
+        testBtn = new GlassButton(this, "Test on screen", true, v -> {
+            RingService s = RingService.instance;
+            if (s == null) { toast("Turn on the accessibility service first"); return; }
+            testing = !testing;
+            s.setForce(testing);
+            testBtn.setText(testing ? "Stop test" : "Test on screen");
         });
-        col.addView(tv);
-        col.addView(s);
-        col.setPadding(0, dp(8), 0, 0);
-        return col;
+        GlassButton play = new GlassButton(this, "Play unlock", false, v -> preview.previewUnlock());
+        row.addView(testBtn, Ui.lp(0, WRAP, 0, 0, Ui.dp(this, 5), 0));
+        ((LinearLayout.LayoutParams) testBtn.getLayoutParams()).weight = 1f;
+        row.addView(play, Ui.lp(0, WRAP, Ui.dp(this, 5), 0, 0, 0));
+        ((LinearLayout.LayoutParams) play.getLayoutParams()).weight = 1f;
+        c.addView(row, gap(14));
     }
 
-    private void refresh() {
-        Bitmap bm = null;
+    private void buildSetup() {
+        GlassCard c = card("1  Turn it on", "WelqPrint draws over the lock screen with an accessibility overlay. "
+                + "No root and no PC.");
+        c.addView(new GlassButton(this, "Open accessibility settings", false, v -> {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            toast("Find WelqPrint and turn it on");
+        }), gap(14));
+        c.addView(Ui.text(this, "Greyed out? Settings > Apps > WelqPrint > menu > Allow restricted settings.",
+                12.5f, 0x99FFFFFF, Typeface.DEFAULT), gap(10));
+    }
+
+    private void buildIcons() {
+        GlassCard c = card("2  Fingerprint icon", "20 built-in designs drawn in code. Tap one to use it.");
+        iconGrid = new TileGrid(this, Icons.NAMES, 4, true, cs.custom ? -1 : cs.icon, i -> {
+            sp.edit().putInt("icon", i).putBoolean("custom", false).apply();
+            reload();
+        });
+        c.addView(iconGrid, gap(14));
+        LinearLayout row = new LinearLayout(this);
+        GlassButton imp = new GlassButton(this, "Import PNG", false, v -> pickPng());
+        GlassButton rem = new GlassButton(this, "Remove PNG", false, v -> {
+            new File(getFilesDir(), "custom.png").delete();
+            customBm = null;
+            sp.edit().putBoolean("custom", false).apply();
+            reload();
+        });
+        row.addView(imp, Ui.lp(0, WRAP, 0, 0, Ui.dp(this, 5), 0));
+        ((LinearLayout.LayoutParams) imp.getLayoutParams()).weight = 1f;
+        row.addView(rem, Ui.lp(0, WRAP, Ui.dp(this, 5), 0, 0, 0));
+        ((LinearLayout.LayoutParams) rem.getLayoutParams()).weight = 1f;
+        c.addView(row, gap(14));
+        customNote = Ui.text(this, "", 12.5f, 0xFF9CC8FF, Typeface.DEFAULT);
+        c.addView(customNote, gap(8));
+    }
+
+    private void buildLook() {
+        GlassCard c = card("3  Size and position", "Line it up with your in-display sensor. Use Test on screen to see it live.");
+        c.addView(new GlassSlider(this, "Size", 30, 140, cs.size, 1, " dp", v -> put("size", v)), gap(10));
+        c.addView(new GlassSlider(this, "Thickness", 10, 80, cs.stroke10, 10, " dp", v -> put("stroke10", v)), gap(0));
+        c.addView(new GlassSlider(this, "Glow", 0, 100, cs.glow, 1, "%", v -> put("glow", v)), gap(0));
+        c.addView(new GlassSlider(this, "Opacity", 20, 100, cs.opacity, 1, "%", v -> put("opacity", v)), gap(0));
+        c.addView(new GlassSlider(this, "Move left / right", -200, 200, cs.x, 1, " dp", v -> put("x", v)), gap(0));
+        c.addView(new GlassSlider(this, "Move up from bottom", 0, 500, cs.y, 1, " dp", v -> put("y", v)), gap(0));
+        c.addView(new GlassToggle(this, "Glass backdrop",
+                "A frosted disc behind the icon. It also helps cover Xiaomi's own icon.", cs.disc,
+                on -> putB("disc", on)), gap(6));
+    }
+
+    private void buildColors() {
+        GlassCard c = card("4  Colors", "Pick a preset or drag the hue and saturation bars.");
+        colorRow(c, "Icon", "cIcon", cs.cIcon);
+        colorRow(c, "Hold animation", "cHold", cs.cHold);
+        colorRow(c, "Unlock animation", "cUnlock", cs.cUnlock);
+        colorRow(c, "Glow", "cGlow", cs.cGlow);
+    }
+
+    private void colorRow(GlassCard c, String label, String key, int col) {
+        c.addView(Ui.text(this, label, 15f, 0xFFFFFFFF, Ui.MED), gap(16));
+        c.addView(new ColorPicker(this, col, v -> {
+            put(key, v);
+            applyTheme();
+        }), gap(4));
+    }
+
+    private void buildHoldAnim() {
+        GlassCard c = card("5  Hold animation", "Plays while you press and hold the fingerprint. 20 styles.");
+        c.addView(new TileGrid(this, Fx.HOLD, 3, false, cs.holdAnim, i -> {
+            put("holdAnim", i);
+            preview.previewHold();
+        }), gap(14));
+        c.addView(new GlassSlider(this, "Hold time", 300, 2000, cs.holdMs, 1, " ms", v -> put("holdMs", v)), gap(10));
+    }
+
+    private void buildUnlockAnim() {
+        GlassCard c = card("6  Unlock animation", "Plays when the phone unlocks and the icon disappears. 20 styles.");
+        c.addView(new TileGrid(this, Fx.UNLOCK, 3, false, cs.unlockAnim, i -> {
+            put("unlockAnim", i);
+            preview.previewUnlock();
+        }), gap(14));
+        c.addView(new GlassSlider(this, "Duration", 200, 1500, cs.unlockMs, 1, " ms", v -> put("unlockMs", v)), gap(10));
+    }
+
+    private void buildHoldUnlock() {
+        GlassCard c = card("7  Hold to unlock", "Hold the icon on the lock screen. WelqPrint plays the animation "
+                + "and asks Android to dismiss the lock screen.");
+        c.addView(new GlassToggle(this, "Hold the icon to unlock", "Needs Shizuku. Without it, a swipe-up gesture is used.",
+                cs.hold, on -> putB("hold", on)), gap(10));
+        c.addView(new GlassToggle(this, "Haptic feedback", "A short buzz when the hold completes.",
+                cs.haptic, on -> putB("haptic", on)), gap(0));
+        c.addView(new GlassToggle(this, "Hide over the passcode screen",
+                "The icon disappears when the PIN or pattern screen opens.", cs.hideBouncer,
+                on -> putB("hideBouncer", on)), gap(0));
+        shzStatus = Ui.text(this, "", 14f, 0xFFFFFFFF, Ui.MED);
+        c.addView(shzStatus, gap(12));
+        c.addView(new GlassButton(this, "Allow WelqPrint in Shizuku", false, v -> requestShizuku()), gap(10));
+        c.addView(Ui.text(this, "Debug", 13f, 0xFF9CC8FF, Ui.MED), gap(16));
+        diagTv = Ui.text(this, "", 12.5f, Ui.SUB, Typeface.DEFAULT);
+        diagTv.setLineSpacing(0f, 1.15f);
+        c.addView(diagTv, gap(4));
+        c.addView(Ui.text(this, "Important: with a PIN, pattern or password, holding only opens the passcode screen. "
+                + "WelqPrint cannot bypass your security. With no lock or swipe-only, it unlocks the phone.",
+                12.5f, 0x99FFFFFF, Typeface.DEFAULT), gap(12));
+    }
+
+    // ------------------------------------------------------------ settings helpers
+    private void put(String k, int v) {
+        sp.edit().putInt(k, v).apply();
+        reload();
+    }
+
+    private void putB(String k, boolean v) {
+        sp.edit().putBoolean(k, v).apply();
+        reload();
+    }
+
+    private void reload() {
+        cs = Cfg.load(this);
+        preview.setConfig(cs, cs.custom ? customBm : null);
+        if (iconGrid != null) iconGrid.select(cs.custom ? -1 : cs.icon);
+        if (customNote != null)
+            customNote.setText(cs.custom ? "Using your imported PNG. Tap a built-in icon to switch back." : "");
+    }
+
+    private void applyTheme() {
+        bg.setBlobColors(cs.cHold, cs.cGlow, cs.cUnlock);
+    }
+
+    private void loadCustom() {
         File f = new File(getFilesDir(), "custom.png");
-        if (sp.getBoolean("custom", false) && f.exists()) bm = BitmapFactory.decodeFile(f.getPath());
-        preview.setState(sp.getInt("size", Cfg.DEF_SIZE), sp.getInt("stroke10", Cfg.DEF_STROKE10), bm);
+        customBm = f.exists() ? BitmapFactory.decodeFile(f.getPath()) : null;
+    }
+
+    // ------------------------------------------------------------ status
+    private void refreshDiag() {
+        if (diagTv == null) return;
+        String t = "Touches on the ring: " + Cfg.touches + "   |   Holds finished: " + Cfg.holds + "\n" + Cfg.diag;
+        if (!t.contentEquals(diagTv.getText())) diagTv.setText(t);
     }
 
     private void updateStatus() {
-        a11yStatus.setText(a11yEnabled() ? "Status: ON" : "Status: OFF");
+        boolean on = a11yEnabled();
+        Ui.pill(a11yPill, on ? "Accessibility ON" : "Accessibility OFF", on ? 0xFF3DDC84 : 0xFFFF6B6B);
         String s;
+        int col;
         try {
-            if (Shizuku.isPreV11() || !Shizuku.pingBinder()) s = "Shizuku: not running";
-            else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) s = "Shizuku: ready";
-            else s = "Shizuku: running, permission needed";
+            if (Shizuku.isPreV11() || !Shizuku.pingBinder()) { s = "Shizuku not running"; col = 0xFFFFB347; }
+            else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                s = "Shizuku ready";
+                col = 0xFF3DDC84;
+            } else { s = "Shizuku needs permission"; col = 0xFFFFB347; }
         } catch (Throwable t) {
-            s = "Shizuku: not running";
+            s = "Shizuku not running";
+            col = 0xFFFFB347;
         }
-        shizukuStatus.setText(s);
+        Ui.pill(shzPill, s, col);
+        if (shzStatus != null) {
+            shzStatus.setText(s);
+            shzStatus.setTextColor(col);
+        }
+        refreshDiag();
     }
 
     private boolean a11yEnabled() {
         String en = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         if (en == null) return false;
-        String me = new ComponentName(this, RingService.class).flattenToString().toLowerCase();
-        String me2 = new ComponentName(this, RingService.class).flattenToShortString().toLowerCase();
+        ComponentName cn = new ComponentName(this, RingService.class);
         String l = en.toLowerCase();
-        return l.contains(me) || l.contains(me2);
+        return l.contains(cn.flattenToString().toLowerCase()) || l.contains(cn.flattenToShortString().toLowerCase());
     }
 
     private void requestShizuku() {
@@ -260,6 +375,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------ PNG import
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null)
+            importPng(data.getData());
+    }
+
+    private void pickPng() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/png");
+        startActivityForResult(i, REQ_PICK);
+    }
+
     private void importPng(Uri uri) {
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             Bitmap bm = in == null ? null : BitmapFactory.decodeStream(in);
@@ -275,8 +405,9 @@ public class MainActivity extends Activity {
             try (FileOutputStream fo = new FileOutputStream(new File(getFilesDir(), "custom.png"))) {
                 fo.write(bo.toByteArray());
             }
+            customBm = bm;
             sp.edit().putBoolean("custom", true).commit();
-            refresh();
+            reload();
         } catch (Exception e) {
             toast("Import failed: " + e.getMessage());
         }
@@ -286,7 +417,7 @@ public class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "?";
+            return "2.0";
         }
     }
 

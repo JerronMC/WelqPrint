@@ -1,7 +1,7 @@
 package com.welqprint.app;
 
 import android.accessibilityservice.AccessibilityService;
-import android.accessibilityservice.AccessibilityServiceInfo;
+import android.accessibilityservice.GestureDescription;
 import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -10,56 +10,73 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 
 import java.io.File;
 
-/** Draws the ring over the lock screen with an accessibility overlay. No root needed. */
+/** Draws the fingerprint over the lock screen with an accessibility overlay. No root needed. */
 public class RingService extends AccessibilityService {
     static volatile RingService instance;
-    private static final long HOLD_MS = 700;
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private WindowManager wm;
-    private RingView view;
-    private boolean force;
+    private FpView view;     // effects window (never touchable)
+    private View touch;      // small invisible window that catches the hold
     private SharedPreferences sp;
+    private Cfg.S c = new Cfg.S();
+    private Bitmap bm;
+    private float d = 1f;
 
-    private final SharedPreferences.OnSharedPreferenceChangeListener prefL =
-            (s, k) -> h.post(this::refresh);
+    private boolean force;      // "Test on screen"
+    private boolean exiting;    // unlock animation is running
+    private boolean suppressed; // hidden until the screen turns off (after a hold unlock)
+    private boolean bouncer;    // passcode screen detected
 
-    private final BroadcastReceiver rx = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) {
-            h.postDelayed(RingService.this::update, 150);
-        }
+    private final Runnable cfgRun = this::onCfg;
+
+    private final SharedPreferences.OnSharedPreferenceChangeListener prefL = (s, k) -> {
+        h.removeCallbacks(cfgRun);
+        h.post(cfgRun);
     };
 
-    private final Runnable holdDone = () -> {
-        if (sp.getBoolean("hold", false) && Sh.ready()) {
-            // Dismisses the keyguard. On a PIN/pattern/password lock this only opens the PIN screen.
-            Sh.exec("wm dismiss-keyguard");
+    private final BroadcastReceiver rx = new BroadcastReceiver() {
+        @Override public void onReceive(Context ctx, Intent i) {
+            String a = i.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(a)) {
+                suppressed = false;
+                bouncer = false;
+                exiting = false;
+                hide();
+                return;
+            }
+            if (Intent.ACTION_USER_PRESENT.equals(a)) {
+                bouncer = false;
+                suppressed = false;
+            }
+            h.postDelayed(RingService.this::update, 120);
         }
     };
 
     @Override
     protected void onServiceConnected() {
         instance = this;
-        AccessibilityServiceInfo info = new AccessibilityServiceInfo();
-        info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
-        info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-        info.notificationTimeout = 200;
-        setServiceInfo(info);
-
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        d = getResources().getDisplayMetrics().density;
         sp = Cfg.sp(this);
         sp.registerOnSharedPreferenceChangeListener(prefL);
+        c = Cfg.load(this);
+        loadBitmap();
         IntentFilter f = new IntentFilter();
         f.addAction(Intent.ACTION_SCREEN_ON);
         f.addAction(Intent.ACTION_SCREEN_OFF);
@@ -68,22 +85,58 @@ public class RingService extends AccessibilityService {
         update();
     }
 
-    @Override public void onAccessibilityEvent(AccessibilityEvent e) { update(); }
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (e != null && e.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            CharSequence pk = e.getPackageName(), cn = e.getClassName();
+            if (pk != null && cn != null && !getPackageName().contentEquals(pk)) {
+                String p = pk.toString();
+                if (p.contains("systemui") || p.contains("keyguard")) {
+                    String s = cn.toString().toLowerCase();
+                    if (s.contains("bouncer") || s.contains("keyguardpin") || s.contains("keyguardpassword")
+                            || s.contains("keyguardpattern") || s.contains("passcode")) bouncer = true;
+                }
+            }
+        }
+        update();
+    }
 
     @Override public void onInterrupt() { }
 
     @Override
     public boolean onUnbind(Intent i) {
         instance = null;
+        h.removeCallbacksAndMessages(null);
         hide();
         try { unregisterReceiver(rx); } catch (Exception ignored) { }
         if (sp != null) sp.unregisterOnSharedPreferenceChangeListener(prefL);
         return super.onUnbind(i);
     }
 
-    /** Used by the "test" button in the app. */
+    /** Used by the "Test on screen" button in the app. */
     void setForce(boolean f) {
         force = f;
+        if (!f && view != null) hide();
+        update();
+    }
+
+    // ------------------------------------------------------------ state
+    private void loadBitmap() {
+        File f = new File(getFilesDir(), "custom.png");
+        bm = (c.custom && f.exists()) ? BitmapFactory.decodeFile(f.getPath()) : null;
+    }
+
+    private void onCfg() {
+        c = Cfg.load(this);
+        loadBitmap();
+        if (view != null) {
+            view.setConfig(c, bm);
+            try { wm.updateViewLayout(view, fpParams()); } catch (Exception ignored) { }
+            if (c.hold && !exiting) addTouch(); else removeTouch();
+            if (touch != null) {
+                try { wm.updateViewLayout(touch, touchParams()); } catch (Exception ignored) { }
+            }
+        }
         update();
     }
 
@@ -91,56 +144,161 @@ public class RingService extends AccessibilityService {
         if (wm == null) return;
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-        boolean locked = pm.isInteractive() && km.isKeyguardLocked();
-        if (force || locked) { if (view == null) show(); } else hide();
+        boolean on = pm.isInteractive();
+        boolean locked = on && km.isKeyguardLocked();
+        boolean want = force || (locked && !suppressed && !(c.hideBouncer && bouncer));
+        if (want) {
+            if (view == null) show();
+            else if (exiting && !force) { /* hold unlock animation is playing */ }
+            else if (exiting) { exiting = false; view.reset(); if (c.hold) addTouch(); }
+        } else if (view != null && !exiting) {
+            if (!locked && on && c.unlockMs > 0) exitAnimated(); else hide();
+        }
     }
 
-    /** Re-applies changed settings. */
-    private void refresh() {
-        if (view != null) { hide(); update(); }
+    private void exitAnimated() {
+        exiting = true;
+        removeTouch();
+        view.playUnlock();
+    }
+
+    // ------------------------------------------------------------ windows
+    private WindowManager.LayoutParams fpParams() {
+        int icon = Math.round(c.size * d);
+        int side = Math.round(icon * FpView.AREA);
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(side, side,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, flags, PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        lp.x = Math.round(c.x * d);
+        lp.y = Math.round(c.y * d) - (side - icon) / 2;
+        return lp;
+    }
+
+    private WindowManager.LayoutParams touchParams() {
+        int icon = Math.round(c.size * d);
+        int side = Math.round(icon * 1.4f);
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(side, side,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, flags, PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        lp.x = Math.round(c.x * d);
+        lp.y = Math.round(c.y * d) - (side - icon) / 2;
+        return lp;
     }
 
     private void show() {
-        view = new RingView(this);
-        int size = sp.getInt("size", Cfg.DEF_SIZE);
-        Bitmap bm = null;
-        File f = new File(getFilesDir(), "custom.png");
-        if (sp.getBoolean("custom", false) && f.exists()) bm = BitmapFactory.decodeFile(f.getPath());
-        view.setState(size, sp.getInt("stroke10", Cfg.DEF_STROKE10), bm);
+        view = new FpView(this);
+        view.setConfig(c, bm);
+        view.listener = new FpView.Listener() {
+            @Override public void onHoldDone() { RingService.this.onHoldDone(); }
 
-        boolean hold = sp.getBoolean("hold", false);
-        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
-        // Not touchable by default so the real sensor and touches work as normal.
-        if (!hold) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, flags, PixelFormat.TRANSLUCENT);
-        float d = getResources().getDisplayMetrics().density;
-        lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        lp.x = Math.round(sp.getInt("x", Cfg.DEF_X) * d);
-        lp.y = Math.round(sp.getInt("y", Cfg.DEF_Y) * d);
-        if (hold) {
-            view.setOnTouchListener((v, e) -> {
-                int a = e.getActionMasked();
-                if (a == MotionEvent.ACTION_DOWN) h.postDelayed(holdDone, HOLD_MS);
-                else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) h.removeCallbacks(holdDone);
-                return true;
-            });
-        }
+            @Override public void onUnlockEnd() { RingService.this.onUnlockEnd(); }
+        };
         try {
-            wm.addView(view, lp);
+            wm.addView(view, fpParams());
         } catch (Exception e) {
             view = null;
+            return;
+        }
+        exiting = false;
+        if (c.hold) addTouch();
+    }
+
+    private void addTouch() {
+        if (touch != null || view == null || !c.hold) return;
+        View t = new View(this);
+        t.setOnTouchListener((v, e) -> {
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN) {
+                Cfg.touches++;
+                if (view != null && !exiting) view.startHold();
+            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                if (view != null && !exiting) view.cancelHold();
+            }
+            return true;
+        });
+        try {
+            wm.addView(t, touchParams());
+            touch = t;
+        } catch (Exception ignored) {
+            touch = null;
+        }
+    }
+
+    private void removeTouch() {
+        if (touch != null) {
+            try { wm.removeView(touch); } catch (Exception ignored) { }
+            touch = null;
         }
     }
 
     private void hide() {
-        h.removeCallbacks(holdDone);
+        removeTouch();
+        exiting = false;
         if (view != null) {
+            view.listener = null;
+            view.reset();
             try { wm.removeView(view); } catch (Exception ignored) { }
             view = null;
+        }
+    }
+
+    // ------------------------------------------------------------ hold -> unlock
+    private void onHoldDone() {
+        if (view == null) return;
+        Cfg.holds++;
+        if (c.haptic) view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        exiting = true;
+        removeTouch();
+        if (!force) suppressed = true; // the ring stays gone (also over the passcode screen)
+        view.playUnlock();
+        doUnlock();
+    }
+
+    private void onUnlockEnd() {
+        if (view == null) return;
+        if (force) {
+            exiting = false;
+            view.reset();
+            if (c.hold) addTouch();
+        } else {
+            hide();
+        }
+    }
+
+    /** Dismisses the lock screen. With a PIN, pattern or password this only opens the passcode screen. */
+    private void doUnlock() {
+        if (Sh.ready()) {
+            Sh.run("wm dismiss-keyguard", null);
+        } else if (!force) {
+            Cfg.diag = "Shizuku not ready - used a swipe-up gesture instead";
+            h.postDelayed(this::swipeUp, 120);
+        } else {
+            Cfg.diag = "Hold worked. Shizuku is not ready, so nothing was sent.";
+        }
+    }
+
+    private void swipeUp() {
+        try {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            Path path = new Path();
+            float x = dm.widthPixels / 2f;
+            path.moveTo(x, dm.heightPixels * 0.88f);
+            path.lineTo(x, dm.heightPixels * 0.30f);
+            GestureDescription.StrokeDescription sd =
+                    new GestureDescription.StrokeDescription(path, 0, 230);
+            dispatchGesture(new GestureDescription.Builder().addStroke(sd).build(), null, null);
+        } catch (Throwable t) {
+            Cfg.diag = "Swipe gesture failed: " + t;
         }
     }
 }
