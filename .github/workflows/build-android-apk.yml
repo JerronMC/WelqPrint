@@ -43,13 +43,22 @@ jobs:
           cp ./*.java src/main/java/com/welqprint/app/
           cp AndroidManifest.xml src/main/AndroidManifest.xml
           cp ic_launcher.png src/main/res/drawable/ic_launcher.png
+          mkdir -p src/main/res/values
+          cat > src/main/res/values/strings.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="a11y_description">Draws the WelqPrint fingerprint over the lock screen and can play unlock animations. It does not read your screen.</string>
+          </resources>
+          XML
           cat > src/main/res/xml/accessibility_service_config.xml <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canRetrieveWindowContent="false"
-              android:notificationTimeout="200" />
+              android:canPerformGestures="true"
+              android:description="@string/a11y_description"
+              android:notificationTimeout="50" />
           XML
           find src -type f | sort >> build-log.txt
 
